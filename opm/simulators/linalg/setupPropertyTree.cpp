@@ -651,6 +651,9 @@ setupSystemCPR(const std::string& conf, const FlowLinearSolverParameters& p)
     //   contract_d - always contract D
     //   row_sum    - always minus the row sum
     prm.put("preconditioner.well_coarse_diagonal", "contract_d"s);
+    // Solve the well system once before the pressure stage, and remove its
+    // correction from the reservoir residual.
+    prm.put("preconditioner.leading_well_solve", false);
 
     // --- Reservoir smoother ---
     prm.put("preconditioner.reservoir_smoother.maxiter", 1);
