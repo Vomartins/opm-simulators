@@ -444,11 +444,17 @@ LUFactorization(T* srcMatrix,
                 int startIdx,
                 int thrBlockSize)
 {
-    int threadBlockSize
-        = ::Opm::gpuistl::detail::getCudaRecomendedThreadBlockSize(cuLUFactorization<T, blocksize>, thrBlockSize);
-    int nThreadBlocks = ::Opm::gpuistl::detail::getNumberOfBlocks(rowsInLevelSet, threadBlockSize);
-    cuLUFactorization<T, blocksize><<<nThreadBlocks, threadBlockSize>>>(
-        srcMatrix, srcRowIndices, srcColumnIndices, naturalToReordered, reorderedToNatual, rowsInLevelSet, startIdx);
+    // invBlockInPlace only implements block sizes up to 3; larger blocks would
+    // be left uninverted.
+    if (blocksize <= 3) {
+        int threadBlockSize
+            = ::Opm::gpuistl::detail::getCudaRecomendedThreadBlockSize(cuLUFactorization<T, blocksize>, thrBlockSize);
+        int nThreadBlocks = ::Opm::gpuistl::detail::getNumberOfBlocks(rowsInLevelSet, threadBlockSize);
+        cuLUFactorization<T, blocksize><<<nThreadBlocks, threadBlockSize>>>(
+            srcMatrix, srcRowIndices, srcColumnIndices, naturalToReordered, reorderedToNatual, rowsInLevelSet, startIdx);
+    } else {
+        OPM_THROW(std::invalid_argument, "Inverting diagonal is not implemented for blocksizes > 3");
+    }
 }
 
 template <int blocksize, class InputScalar, class OutputScalar, MatrixStorageMPScheme mixedPrecisionScheme>
@@ -469,6 +475,10 @@ LUFactorizationSplit(InputScalar* srcReorderedLowerMat,
                      int rowsInLevelSet,
                      int thrBlockSize)
 {
+    // See LUFactorization.
+    if (blocksize > 3) {
+        OPM_THROW(std::invalid_argument, "Inverting diagonal is not implemented for blocksizes > 3");
+    }
     int threadBlockSize = ::Opm::gpuistl::detail::getCudaRecomendedThreadBlockSize(
         cuLUFactorizationSplit<blocksize, InputScalar, OutputScalar, mixedPrecisionScheme>, thrBlockSize);
     int nThreadBlocks = ::Opm::gpuistl::detail::getNumberOfBlocks(rowsInLevelSet, threadBlockSize);
