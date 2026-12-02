@@ -37,6 +37,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 
 namespace Opm {
@@ -50,6 +51,22 @@ using ParResComm = Dune::OwnerOverlapCopyCommunication<int, int>;
 template<typename Scalar>
 using ParResOperator = Dune::OverlappingSchwarzOperator<RRMatrix<Scalar>, ResVector<Scalar>, ResVector<Scalar>, ParResComm>;
 #endif
+
+namespace detail {
+// Device copy of the well matrix D and the device well sub-solver.  Only the
+// GPU backend has them; the CPU specialization is empty.
+template <class Backend, bool isGpu = Backend::isGpu>
+struct DeviceWellSolve {
+};
+
+template <class Backend>
+struct DeviceWellSolve<Backend, true> {
+    // The solver refers to the device matrix in system, so it is declared
+    // after it and destroyed first.
+    typename Backend::DeviceWellSystem system;
+    std::unique_ptr<typename Backend::WellSolver> solver;
+};
+} // namespace detail
 
 // Preconditioner for the coupled reservoir-well system.
 //
@@ -65,10 +82,11 @@ using ParResOperator = Dune::OverlappingSchwarzOperator<RRMatrix<Scalar>, ResVec
 // For parallel runs, copyOwnerToAll synchronises overlap DOFs before
 // each reservoir sub-solve.
 //
-// On the GPU backend the reservoir sub-solvers run on the device, while the
-// well sub-solver stays on the CPU: the well system is small, so the cost of
-// moving its right-hand side and solution across is negligible. The CPRW
-// pressure stage (add_wells) is CPU only.
+// On the GPU backend the reservoir sub-solvers run on the device.  The well
+// sub-solver runs on the device too, on a block-sparse copy of D, unless it is
+// umfpack: there is no GPU sparse direct solver, so umfpack runs on the CPU on
+// the host copy of D, with the right-hand side and solution copied across.
+// The CPRW pressure stage (add_wells) is CPU only.
 template <class Scalar,
           class ResOp,
           class ResComm = Dune::Amg::SequentialInformation,
@@ -143,7 +161,7 @@ public:
     {
         updatePressureStage();
         Backend::updateResSolver(*resSmoother_);
-        wellSolver_->preconditioner().update();
+        updateWellSolver();
     }
 
     void updateForChangedWellStructure()
@@ -260,8 +278,11 @@ private:
     ResWork resRes_;
     WellWork wRes_;
 
-    // GPU backend only: host-side copies of the well right-hand side and
-    // correction, used to run the CPU well sub-solver.
+    // GPU backend only.  wellSolveOnDevice_ is false for umfpack, which runs
+    // on the CPU on host-side copies of the well right-hand side and
+    // correction; otherwise deviceWell_ holds the device well sub-solver.
+    bool wellSolveOnDevice_ = false;
+    detail::DeviceWellSolve<Backend> deviceWell_;
     ConditionalStorage<isGpu, WellVector<Scalar>> hostWRes_;
     ConditionalStorage<isGpu, WellVector<Scalar>> hostDwSol_;
 
@@ -320,6 +341,14 @@ private:
     {
         Dune::InverseOperatorResult well_result;
         if constexpr (isGpu) {
+            if (wellSolveOnDevice_) {
+                // No solver means no open wells.
+                if (deviceWell_.solver) {
+                    Backend::permuteWellRhs(deviceWell_.system, rhs, tmp_wRes_);
+                    deviceWell_.solver->apply(sol, tmp_wRes_, well_result);
+                }
+                return;
+            }
             if (hostWRes_->size() == 0) {
                 return;
             }
@@ -342,10 +371,70 @@ private:
 
     void initWellSolver()
     {
+        if constexpr (isGpu) {
+            if (wellSolveOnDevice_) {
+                deviceWell_.solver.reset();
+                const auto& D = Backend::cpuWellMatrix(S_);
+                if (D.N() == 0) {
+                    return;
+                }
+                Backend::setWellSystem(deviceWell_.system, D, /*newStructure=*/true);
+                deviceWell_.solver = std::make_unique<typename Backend::WellSolver>(
+                    *deviceWell_.system.gpuPD,
+                    /*parallel=*/false,
+                    wellprm_,
+                    /*pressureIndex=*/0,
+                    std::function<WellWork()>(),
+                    /*forceSerial=*/true,
+                    /*comm=*/nullptr);
+                return;
+            }
+        }
         wop_ = std::make_unique<WellOperator>(Backend::cpuWellMatrix(S_));
         std::function<WellVector<Scalar>()> weightsCalculatorWell;
         wellSolver_ = std::make_unique<WellFlexibleSolverType>(
             *wop_, wellprm_, weightsCalculatorWell, dummyWellPressureIndex);
+    }
+
+    // New values in D, same structure.
+    void updateWellSolver()
+    {
+        if constexpr (isGpu) {
+            if (wellSolveOnDevice_) {
+                if (deviceWell_.solver) {
+                    Backend::setWellSystem(
+                        deviceWell_.system, Backend::cpuWellMatrix(S_), /*newStructure=*/false);
+                    deviceWell_.solver->update();
+                }
+                return;
+            }
+        }
+        wellSolver_->preconditioner().update();
+    }
+
+    // The device well solve must be stationary, because flexgmres is not
+    // available on the GPU, and its preconditioner must handle the 4x4 well
+    // blocks, which only the GPU ilu0 (block ILU0 from cuSPARSE/hipSPARSE)
+    // does.
+    static void checkDeviceWellSolver(const Opm::PropertyTree& wellprm)
+    {
+        const auto solver = wellprm.get<std::string>("solver", "bicgstab");
+        if (solver != "preconditioner2inverseoperator" && solver != "loopsolver") {
+            OPM_THROW(std::invalid_argument,
+                      "With --linear-solver-accelerator=gpu, system_cpr solves the wells on the "
+                      "GPU, which needs a stationary well solver: "
+                      "'preconditioner.well_solver.solver' must be "
+                      "'preconditioner2inverseoperator' or 'loopsolver' (it is '"
+                          + solver + "'), or 'umfpack' to solve the wells on the CPU.");
+        }
+        const auto prec = wellprm.get<std::string>("preconditioner.type", "");
+        if (prec != "ilu0") {
+            OPM_THROW(std::invalid_argument,
+                      "With --linear-solver-accelerator=gpu, "
+                      "'preconditioner.well_solver.preconditioner.type' must be 'ilu0' (it is '"
+                          + prec + "'): the well matrix has 4x4 blocks, which the other GPU "
+                          "preconditioners do not support.");
+        }
     }
 
     void initSubSolvers(const Opm::PropertyTree& prm,
@@ -354,6 +443,12 @@ private:
         auto resprm = prm.get_child("reservoir_solver");
         auto resprmsmoother = prm.get_child("reservoir_smoother");
         wellprm_ = prm.get_child("well_solver");
+        if constexpr (isGpu) {
+            wellSolveOnDevice_ = wellprm_.get<std::string>("solver", "bicgstab") != "umfpack";
+            if (wellSolveOnDevice_) {
+                checkDeviceWellSolver(wellprm_);
+            }
+        }
 
         // add_wells is the same switch the classic CPR/CPRW pair uses: it
         // promotes the pressure stage from reservoir-only CPR to CPRW over the
@@ -464,8 +559,10 @@ private:
         Backend::resize(tmp_wRes_, numWell, numWellDofs);
         Backend::resize(wRes_, numWell, numWellDofs);
         if constexpr (isGpu) {
-            hostWRes_->resize(numWell);
-            hostDwSol_->resize(numWell);
+            if (!wellSolveOnDevice_) {
+                hostWRes_->resize(numWell);
+                hostDwSol_->resize(numWell);
+            }
         }
     }
 };
