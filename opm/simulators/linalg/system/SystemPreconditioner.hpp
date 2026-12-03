@@ -28,6 +28,7 @@
 #include <opm/simulators/linalg/system/SystemTypes.hpp>
 
 #include <opm/common/ErrorMacros.hpp>
+#include <opm/common/OpmLog/OpmLog.hpp>
 #include <opm/material/common/ConditionalStorage.hpp>
 
 #include <dune/istl/operators.hh>
@@ -53,18 +54,23 @@ using ParResOperator = Dune::OverlappingSchwarzOperator<RRMatrix<Scalar>, ResVec
 #endif
 
 namespace detail {
-// Device copy of the well matrix D and the device well sub-solver.  Only the
-// GPU backend has them; the CPU specialization is empty.
+// Device well sub-solver.  Only the GPU backend has one; the CPU
+// specialization is empty.
 template <class Backend, bool isGpu = Backend::isGpu>
 struct DeviceWellSolve {
 };
 
 template <class Backend>
 struct DeviceWellSolve<Backend, true> {
-    // The solver refers to the device matrix in system, so it is declared
-    // after it and destroyed first.
+    // Iterative solver (ILU0) on a device copy of D.  The solver refers to the
+    // device matrix in system, so it is declared after it and destroyed first.
     typename Backend::DeviceWellSystem system;
     std::unique_ptr<typename Backend::WellSolver> solver;
+    // Direct solver (cyclic_reduction).
+    std::unique_ptr<typename Backend::WellCyclicReduction> cr;
+    // The cyclic reduction cannot solve the current D (a branched well, or a
+    // singular pivot block), so umfpack solves it on the host instead.
+    bool hostFallback = false;
 };
 } // namespace detail
 
@@ -83,9 +89,11 @@ struct DeviceWellSolve<Backend, true> {
 // each reservoir sub-solve.
 //
 // On the GPU backend the reservoir sub-solvers run on the device.  The well
-// sub-solver runs on the device too, on a block-sparse copy of D, unless it is
-// umfpack: there is no GPU sparse direct solver, so umfpack runs on the CPU on
-// the host copy of D, with the right-hand side and solution copied across.
+// sub-solver runs on the device too, unless it is umfpack, which runs on the
+// CPU on the host copy of D, with the right-hand side and solution copied
+// across.  On the device, cyclic_reduction is a direct solve for wells whose
+// segments form a chain, and falls back to umfpack on the host otherwise;
+// the other choices are stationary iterations with block ILU0.
 // The CPRW pressure stage (add_wells) is CPU only.
 template <class Scalar,
           class ResOp,
@@ -281,6 +289,8 @@ private:
     // GPU backend only.  wellSolveOnDevice_ is false for umfpack, which runs
     // on the CPU on host-side copies of the well right-hand side and
     // correction; otherwise deviceWell_ holds the device well sub-solver.
+    // The host copies are also used when cyclic_reduction falls back to the
+    // host.
     bool wellSolveOnDevice_ = false;
     detail::DeviceWellSolve<Backend> deviceWell_;
     ConditionalStorage<isGpu, WellVector<Scalar>> hostWRes_;
@@ -341,9 +351,11 @@ private:
     {
         Dune::InverseOperatorResult well_result;
         if constexpr (isGpu) {
-            if (wellSolveOnDevice_) {
+            if (wellSolveOnDevice_ && !deviceWell_.hostFallback) {
                 // No solver means no open wells.
-                if (deviceWell_.solver) {
+                if (deviceWell_.cr) {
+                    deviceWell_.cr->apply(rhs, sol);
+                } else if (deviceWell_.solver) {
                     Backend::permuteWellRhs(deviceWell_.system, rhs, tmp_wRes_);
                     deviceWell_.solver->apply(sol, tmp_wRes_, well_result);
                 }
@@ -374,8 +386,19 @@ private:
         if constexpr (isGpu) {
             if (wellSolveOnDevice_) {
                 deviceWell_.solver.reset();
+                deviceWell_.cr.reset();
+                deviceWell_.hostFallback = false;
                 const auto& D = Backend::cpuWellMatrix(S_);
                 if (D.N() == 0) {
+                    return;
+                }
+                if (useCyclicReduction()) {
+                    deviceWell_.cr = std::make_unique<typename Backend::WellCyclicReduction>(D);
+                    if (deviceWell_.cr->isSupported()) {
+                        factorizeCyclicReduction();
+                    } else {
+                        startHostWellFallback(deviceWell_.cr->unsupportedReason());
+                    }
                     return;
                 }
                 Backend::setWellSystem(deviceWell_.system, D, /*newStructure=*/true);
@@ -401,7 +424,13 @@ private:
     {
         if constexpr (isGpu) {
             if (wellSolveOnDevice_) {
-                if (deviceWell_.solver) {
+                if (deviceWell_.cr) {
+                    if (deviceWell_.cr->isSupported()) {
+                        factorizeCyclicReduction();
+                    } else {
+                        wellSolver_->preconditioner().update();
+                    }
+                } else if (deviceWell_.solver) {
                     Backend::setWellSystem(
                         deviceWell_.system, Backend::cpuWellMatrix(S_), /*newStructure=*/false);
                     deviceWell_.solver->update();
@@ -412,18 +441,63 @@ private:
         wellSolver_->preconditioner().update();
     }
 
-    // The device well solve must be stationary, because flexgmres is not
-    // available on the GPU, and its preconditioner must handle the 4x4 well
-    // blocks, which only the GPU ilu0 (block ILU0 from cuSPARSE/hipSPARSE)
-    // does.
+    bool useCyclicReduction() const
+    {
+        return wellprm_.get<std::string>("solver", "bicgstab") == "cyclic_reduction";
+    }
+
+    // Factorize the current D for the cyclic reduction, or solve it on the
+    // host if a pivot block is singular.  GPU backend only.
+    void factorizeCyclicReduction()
+    {
+        if constexpr (isGpu) {
+            if (deviceWell_.cr->factorize(Backend::cpuWellMatrix(S_))) {
+                if (deviceWell_.hostFallback) {
+                    OpmLog::info("system_cpr: the well solve is back on the GPU (cyclic reduction).");
+                }
+                deviceWell_.hostFallback = false;
+            } else {
+                startHostWellFallback("a pivot block of the cyclic reduction is singular");
+            }
+        }
+    }
+
+    // Solve the wells with umfpack on the host until the cyclic reduction can
+    // take over again.  Builds (and so factorizes) the host solver for the
+    // current D.  GPU backend only.
+    void startHostWellFallback(const std::string& reason)
+    {
+        if constexpr (isGpu) {
+            if (!deviceWell_.hostFallback) {
+                OpmLog::warning("system_cpr: the well solve runs on the CPU (umfpack) because "
+                                + reason + ".");
+            }
+            deviceWell_.hostFallback = true;
+            const auto& D = Backend::cpuWellMatrix(S_);
+            Opm::PropertyTree prm;
+            prm.put("solver", std::string("umfpack"));
+            wop_ = std::make_unique<WellOperator>(D);
+            wellSolver_ = std::make_unique<WellFlexibleSolverType>(
+                *wop_, prm, std::function<WellVector<Scalar>()>(), dummyWellPressureIndex);
+            hostWRes_->resize(D.N());
+            hostDwSol_->resize(D.N());
+        }
+    }
+
+    // The device well solve is either cyclic_reduction or stationary with the
+    // GPU ilu0: flexgmres is not available on the GPU, and only the GPU ilu0
+    // (block ILU0 from cuSPARSE/hipSPARSE) handles the 4x4 well blocks.
     static void checkDeviceWellSolver(const Opm::PropertyTree& wellprm)
     {
         const auto solver = wellprm.get<std::string>("solver", "bicgstab");
+        if (solver == "cyclic_reduction") {
+            return;
+        }
         if (solver != "preconditioner2inverseoperator" && solver != "loopsolver") {
             OPM_THROW(std::invalid_argument,
                       "With --linear-solver-accelerator=gpu, system_cpr solves the wells on the "
-                      "GPU, which needs a stationary well solver: "
-                      "'preconditioner.well_solver.solver' must be "
+                      "GPU, which needs a direct or stationary well solver: "
+                      "'preconditioner.well_solver.solver' must be 'cyclic_reduction', "
                       "'preconditioner2inverseoperator' or 'loopsolver' (it is '"
                           + solver + "'), or 'umfpack' to solve the wells on the CPU.");
         }
@@ -448,6 +522,10 @@ private:
             if (wellSolveOnDevice_) {
                 checkDeviceWellSolver(wellprm_);
             }
+        } else if (useCyclicReduction()) {
+            OPM_THROW(std::invalid_argument,
+                      "The well solver 'cyclic_reduction' of system_cpr needs "
+                      "--linear-solver-accelerator=gpu; use 'umfpack' on the CPU.");
         }
 
         // add_wells is the same switch the classic CPR/CPRW pair uses: it
@@ -559,7 +637,7 @@ private:
         Backend::resize(tmp_wRes_, numWell, numWellDofs);
         Backend::resize(wRes_, numWell, numWellDofs);
         if constexpr (isGpu) {
-            if (!wellSolveOnDevice_) {
+            if (!wellSolveOnDevice_ || deviceWell_.hostFallback) {
                 hostWRes_->resize(numWell);
                 hostDwSol_->resize(numWell);
             }

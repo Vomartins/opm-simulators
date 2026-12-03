@@ -20,6 +20,7 @@
 #define OPM_GPUSYSTEMBACKEND_HEADER_INCLUDED
 
 #include <opm/simulators/linalg/gpuistl/GpuSystemTypes.hpp>
+#include <opm/simulators/linalg/gpuistl/GpuWellCyclicReduction.hpp>
 #include <opm/simulators/linalg/gpuistl/detail/FlexibleSolverWrapper.hpp>
 #include <opm/simulators/linalg/system/SystemPreconditioner.hpp>
 
@@ -43,9 +44,10 @@ namespace Opm::gpuistl
 // CpuSystemBackend for the CPU counterpart.
 //
 // The reservoir sub-solvers run on the GPU through FlexibleSolverWrapper.
-// The well sub-solver runs on the GPU as well, on a block-sparse device copy
-// of the well matrix D, unless it is umfpack, which runs on the CPU on the
-// host copy of D.  Sequential runs only.
+// The well sub-solver runs on the GPU as well, either as a direct solve by
+// block cyclic reduction (GpuWellCyclicReduction) or as an iterative solver on
+// a block-sparse device copy of the well matrix D, unless it is umfpack, which
+// runs on the CPU on the host copy of D.  Sequential runs only.
 template <typename ScalarT>
 struct GpuSystemBackend {
     static constexpr bool isGpu = true;
@@ -65,6 +67,7 @@ struct GpuSystemBackend {
     // The device well sub-solver is the same wrapper over a device copy of D:
     // the block size (4 for the wells) is a runtime property of the matrix.
     using WellSolver = ResSolver;
+    using WellCyclicReduction = GpuWellCyclicReduction<Scalar>;
 
     // Device copy of the well matrix D for the device well sub-solver.
     //

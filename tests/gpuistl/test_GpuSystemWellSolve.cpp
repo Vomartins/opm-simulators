@@ -111,10 +111,17 @@ withInjector(WWMatrix<double> D)
     return D;
 }
 
+using Pattern = std::vector<std::vector<std::size_t>>;
+
+// Well blocks 2, 3, 4 form a multisegment well whose segments are a chain.
+const Pattern chainWellPattern {{0}, {1}, {2, 3}, {2, 3, 4}, {3, 4}};
+// The same well with a branch: segments 3 and 4 both have segment 2 as outlet.
+const Pattern branchedWellPattern {{0}, {1}, {2, 3, 4}, {2, 3}, {2, 4}};
+
 // Four reservoir cells in a chain and three wells: two standard wells (one
-// block each) and a multisegment well with three segments in a chain.  The
-// merged well matrix D therefore has the block-diagonal layout of the
-// WellMatrixMerger output.
+// block each) and a multisegment well with three segments.  The merged well
+// matrix D therefore has the block-diagonal layout of the WellMatrixMerger
+// output.
 struct WellSystem {
     static constexpr std::size_t numCells = 4;
     static constexpr std::size_t numWellBlocks = 5;
@@ -127,8 +134,7 @@ struct WellSystem {
         = makeMatrix<WRMatrix<double>>(numWellBlocks, numCells, {{0}, {3}, {1}, {2}, {2}}, 2.0);
     RWMatrix<double> C
         = makeMatrix<RWMatrix<double>>(numCells, numWellBlocks, {{0}, {2}, {3, 4}, {1}}, -1.0);
-    WWMatrix<double> D = withInjector(makeMatrix<WWMatrix<double>>(
-        numWellBlocks, numWellBlocks, {{0}, {1}, {2, 3}, {2, 3, 4}, {3, 4}}, 3.0));
+    WWMatrix<double> D;
 
     GpuRRMatrix<double> gpuA = GpuRRMatrix<double>::fromMatrix(A);
     GpuWRMatrix<double> gpuB = makeScalarGpuMatrix(B);
@@ -136,7 +142,8 @@ struct WellSystem {
     GpuWWMatrix<double> gpuD = makeScalarGpuMatrix(D);
     GpuSystemMatrix<double> S;
 
-    WellSystem()
+    explicit WellSystem(const Pattern& wellPattern = chainWellPattern)
+        : D(withInjector(makeMatrix<WWMatrix<double>>(numWellBlocks, numWellBlocks, wellPattern, 3.0)))
     {
         S.A = &gpuA;
         S.B = &gpuB;
@@ -237,6 +244,35 @@ BOOST_AUTO_TEST_CASE(DeviceWellSolveMatchesUmfpack)
 {
     WellSystem s;
     auto device = makePreconditioner(s.S, makePrm("preconditioner2inverseoperator", "ilu0"));
+    auto host = makePreconditioner(s.S, makePrm("umfpack", ""));
+    checkSameApply(device, host);
+
+    s.changeValues();
+    device.update();
+    host.update();
+    checkSameApply(device, host);
+}
+
+// The cyclic reduction is a direct solve, so it reproduces UMFPACK on any D
+// whose wells are chains.
+BOOST_AUTO_TEST_CASE(CyclicReductionMatchesUmfpack)
+{
+    WellSystem s;
+    auto device = makePreconditioner(s.S, makePrm("cyclic_reduction", ""));
+    auto host = makePreconditioner(s.S, makePrm("umfpack", ""));
+    checkSameApply(device, host);
+
+    s.changeValues();
+    device.update();
+    host.update();
+    checkSameApply(device, host);
+}
+
+// A branched well is solved by UMFPACK on the host instead.
+BOOST_AUTO_TEST_CASE(CyclicReductionFallsBackForBranchedWells)
+{
+    WellSystem s(branchedWellPattern);
+    auto device = makePreconditioner(s.S, makePrm("cyclic_reduction", ""));
     auto host = makePreconditioner(s.S, makePrm("umfpack", ""));
     checkSameApply(device, host);
 
