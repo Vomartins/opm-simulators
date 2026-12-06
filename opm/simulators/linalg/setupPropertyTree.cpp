@@ -651,6 +651,10 @@ setupSystemCPR(const std::string& conf, const FlowLinearSolverParameters& p)
     //   contract_d - always contract D
     //   row_sum    - always minus the row sum
     prm.put("preconditioner.well_coarse_diagonal", "contract_d"s);
+    // Solve the well system well by well (one well_solver per well) instead
+    // of on the whole of D.  D is block diagonal by well, so this is the same
+    // solve for direct and ILU-type well solvers.
+    prm.put("preconditioner.per_well_solve", false);
 
     // --- Reservoir smoother ---
     prm.put("preconditioner.reservoir_smoother.maxiter", 1);

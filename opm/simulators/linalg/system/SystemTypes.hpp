@@ -150,6 +150,48 @@ struct WellDofLayout
 };
 
 // --------------------------------------------------------------------------
+// Split a square block-sparse matrix into the finest sequence of diagonal
+// blocks that no off-diagonal entry crosses.  Returns the prefix sums of the
+// block sizes: block k spans rows and columns [offsets[k], offsets[k+1]).
+//
+// For the merged well matrix D this recovers the wells (WellMatrixMerger
+// concatenates the per-well D_j, which are each connected), without needing a
+// WellDofLayout.  Solving D x = b block by block then gives the same x as
+// solving it as a whole.
+// --------------------------------------------------------------------------
+template <class Matrix>
+std::vector<std::size_t> diagonalBlockOffsets(const Matrix& M)
+{
+    const std::size_t n = M.N();
+    if (n == 0) {
+        return {};
+    }
+
+    // Lowest column in each row and in any later row.  A block may end after
+    // row r only if no later row reaches back to column r or before.
+    std::vector<std::size_t> laterMinCol(n + 1, n);
+    for (std::size_t r = n; r-- > 0;) {
+        std::size_t minCol = r;
+        for (auto it = M[r].begin(); it != M[r].end(); ++it) {
+            minCol = std::min(minCol, static_cast<std::size_t>(it.index()));
+        }
+        laterMinCol[r] = std::min(minCol, laterMinCol[r + 1]);
+    }
+
+    std::vector<std::size_t> offsets {0};
+    std::size_t maxCol = 0;
+    for (std::size_t r = 0; r < n; ++r) {
+        for (auto it = M[r].begin(); it != M[r].end(); ++it) {
+            maxCol = std::max(maxCol, static_cast<std::size_t>(it.index()));
+        }
+        if (maxCol <= r && laterMinCol[r + 1] > r) {
+            offsets.push_back(r + 1);
+        }
+    }
+    return offsets;
+}
+
+// --------------------------------------------------------------------------
 // SystemMatrix: a lightweight read-only view over a 2×2 block-matrix
 // structure.  All four sub-blocks are stored as const pointers; the actual
 // data lives elsewhere (the reservoir block in ISTLSolver::matrix_, the
