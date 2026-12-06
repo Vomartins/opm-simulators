@@ -559,6 +559,7 @@ list (APPEND TEST_SOURCE_FILES
   tests/test_tpsa_primaryvariables.cpp
   tests/test_vfpproperties.cpp
   tests/test_SystemCprwPressureStage.cpp
+  tests/test_SystemPreconditionerPerWell.cpp
   tests/test_MswCprWellDiagonal.cpp
   tests/test_WellMatrixMerger.cpp
   tests/test_WellPerformanceEventTracker.cpp

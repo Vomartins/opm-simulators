@@ -33,11 +33,13 @@
 #include <dune/istl/operators.hh>
 #include <dune/istl/paamg/pinfo.hh>
 
+#include <cstddef>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <type_traits>
+#include <vector>
 
 namespace Opm {
 
@@ -143,7 +145,7 @@ public:
     {
         updatePressureStage();
         Backend::updateResSolver(*resSmoother_);
-        wellSolver_->preconditioner().update();
+        updateWellSolver();
     }
 
     void updateForChangedWellStructure()
@@ -204,7 +206,7 @@ public:
             Backend::add(wSol_, dwSol_);
             // resRes_ -= C * dwSol_
             Backend::mmv(C, dwSol_, resRes_);
-            // resRes_ -= D * dwSol_
+            // wRes_ -= D * dwSol_
             Backend::mmv(D, dwSol_, wRes_);
 
             Dune::InverseOperatorResult res_result;
@@ -242,6 +244,22 @@ private:
     std::unique_ptr<ResFlexibleSolverType> resSolver_;
     std::unique_ptr<ResFlexibleSolverType> resSmoother_;
     std::unique_ptr<WellFlexibleSolverType> wellSolver_;
+
+    // per_well_solve: one well sub-solver per diagonal block of D (one per
+    // well), each on its own copy of the block, instead of wellSolver_ on the
+    // whole of D.  D is block diagonal by well, so this gives the same result
+    // for direct and ILU-type well solvers, and the wells can be solved
+    // independently.
+    struct PerWellSolver {
+        std::size_t firstBlock = 0;
+        std::unique_ptr<WWMatrix<Scalar>> D;
+        std::unique_ptr<WellOperator> op;
+        std::unique_ptr<WellFlexibleSolverType> solver;
+        WellVector<Scalar> rhs;
+        WellVector<Scalar> sol;
+    };
+    bool perWellSolve_ = false;
+    std::vector<PerWellSolver> perWellSolvers_;
 
     // Non-null when the pressure stage includes the well unknowns (CPRW).
     // Then resSolver_ is not built and stage 1 goes through cprwStage_.
@@ -318,18 +336,38 @@ private:
     // side, so it always works on a copy.
     void applyWellSolver(WellWork& sol, const WellWork& rhs)
     {
-        Dune::InverseOperatorResult well_result;
         if constexpr (isGpu) {
             if (hostWRes_->size() == 0) {
                 return;
             }
             rhs.copyToHost(*hostWRes_);
             *hostDwSol_ = 0.0;
-            wellSolver_->apply(*hostDwSol_, *hostWRes_, well_result);
+            solveWellSystem(*hostDwSol_, *hostWRes_);
             sol.copyFromHost(*hostDwSol_);
         } else {
             tmp_wRes_ = rhs;
-            wellSolver_->apply(sol, tmp_wRes_, well_result);
+            solveWellSystem(sol, tmp_wRes_);
+        }
+    }
+
+    // Host-side well solve, on the whole of D or well by well.  sol must be
+    // zero on entry; rhs may be overwritten.
+    void solveWellSystem(WellVector<Scalar>& sol, WellVector<Scalar>& rhs)
+    {
+        Dune::InverseOperatorResult well_result;
+        if (!perWellSolve_) {
+            wellSolver_->apply(sol, rhs, well_result);
+            return;
+        }
+        for (auto& well : perWellSolvers_) {
+            for (std::size_t i = 0; i < well.rhs.size(); ++i) {
+                well.rhs[i] = rhs[well.firstBlock + i];
+            }
+            well.sol = 0.0;
+            well.solver->apply(well.sol, well.rhs, well_result);
+            for (std::size_t i = 0; i < well.sol.size(); ++i) {
+                sol[well.firstBlock + i] = well.sol[i];
+            }
         }
     }
 
@@ -342,10 +380,74 @@ private:
 
     void initWellSolver()
     {
-        wop_ = std::make_unique<WellOperator>(Backend::cpuWellMatrix(S_));
+        const auto& D = Backend::cpuWellMatrix(S_);
         std::function<WellVector<Scalar>()> weightsCalculatorWell;
-        wellSolver_ = std::make_unique<WellFlexibleSolverType>(
-            *wop_, wellprm_, weightsCalculatorWell, dummyWellPressureIndex);
+        if (!perWellSolve_) {
+            wop_ = std::make_unique<WellOperator>(D);
+            wellSolver_ = std::make_unique<WellFlexibleSolverType>(
+                *wop_, wellprm_, weightsCalculatorWell, dummyWellPressureIndex);
+            return;
+        }
+
+        const auto offsets = diagonalBlockOffsets(D);
+        perWellSolvers_.clear();
+        perWellSolvers_.reserve(offsets.empty() ? 0 : offsets.size() - 1);
+        for (std::size_t k = 0; k + 1 < offsets.size(); ++k) {
+            PerWellSolver well;
+            well.firstBlock = offsets[k];
+            well.D = copyDiagonalBlock(D, offsets[k], offsets[k + 1]);
+            well.op = std::make_unique<WellOperator>(*well.D);
+            well.solver = std::make_unique<WellFlexibleSolverType>(
+                *well.op, wellprm_, weightsCalculatorWell, dummyWellPressureIndex);
+            well.rhs.resize(well.D->N());
+            well.sol.resize(well.D->N());
+            perWellSolvers_.push_back(std::move(well));
+        }
+    }
+
+    // New values in D, same structure.
+    void updateWellSolver()
+    {
+        if (!perWellSolve_) {
+            wellSolver_->preconditioner().update();
+            return;
+        }
+        const auto& D = Backend::cpuWellMatrix(S_);
+        for (auto& well : perWellSolvers_) {
+            copyDiagonalBlockValues(D, well.firstBlock, *well.D);
+            well.solver->preconditioner().update();
+        }
+    }
+
+    // Copy of the diagonal block of D spanning block rows/columns [first, end).
+    static std::unique_ptr<WWMatrix<Scalar>>
+    copyDiagonalBlock(const WWMatrix<Scalar>& D, std::size_t first, std::size_t end)
+    {
+        const std::size_t n = end - first;
+        std::size_t nnz = 0;
+        for (std::size_t i = first; i < end; ++i) {
+            nnz += D[i].size();
+        }
+        auto block = std::make_unique<WWMatrix<Scalar>>(n, n, nnz, WWMatrix<Scalar>::row_wise);
+        for (auto row = block->createbegin(); row != block->createend(); ++row) {
+            const auto& srcRow = D[first + row.index()];
+            for (auto it = srcRow.begin(); it != srcRow.end(); ++it) {
+                row.insert(it.index() - first);
+            }
+        }
+        copyDiagonalBlockValues(D, first, *block);
+        return block;
+    }
+
+    static void
+    copyDiagonalBlockValues(const WWMatrix<Scalar>& D, std::size_t first, WWMatrix<Scalar>& block)
+    {
+        for (std::size_t i = 0; i < block.N(); ++i) {
+            auto dst = block[i].begin();
+            for (auto src = D[first + i].begin(); src != D[first + i].end(); ++src, ++dst) {
+                *dst = *src;
+            }
+        }
     }
 
     void initSubSolvers(const Opm::PropertyTree& prm,
@@ -354,6 +456,7 @@ private:
         auto resprm = prm.get_child("reservoir_solver");
         auto resprmsmoother = prm.get_child("reservoir_smoother");
         wellprm_ = prm.get_child("well_solver");
+        perWellSolve_ = prm.get("per_well_solve", false);
 
         // add_wells is the same switch the classic CPR/CPRW pair uses: it
         // promotes the pressure stage from reservoir-only CPR to CPRW over the
