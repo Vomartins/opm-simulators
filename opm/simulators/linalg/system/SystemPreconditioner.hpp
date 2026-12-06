@@ -220,6 +220,19 @@ public:
         Backend::setZero(resSol_);
         Backend::setZero(wSol_);
 
+        // Stage 0 (optional, leading_well_solve): well solve, so that the
+        // pressure stage sees a reservoir residual that already includes the
+        // effect of the well correction.
+        if (leadingWellSolve_) {
+            Backend::setZero(dwSol_);
+            applyWellSolver(dwSol_, wRes_);
+            Backend::add(wSol_, dwSol_);
+            // resRes_ -= C * dwSol_
+            Backend::mmv(C, dwSol_, resRes_);
+            // wRes_ -= D * dwSol_
+            Backend::mmv(D, dwSol_, wRes_);
+        }
+
         // Stage 1: pressure solve.  Either reservoir-only CPR, or -- with
         // add_wells -- CPRW on the full system, in which case the stage also
         // produces a correction for the well unknowns.
@@ -263,6 +276,7 @@ private:
     int pressureIndex_ = 0;
     static constexpr int dummyWellPressureIndex = std::numeric_limits<int>::min();
     Opm::PropertyTree wellprm_;
+    bool leadingWellSolve_ = false;
 
     // Only used on the CPU: the GPU reservoir sub-solvers build their own operator.
     std::unique_ptr<typename Backend::ResOperator> rop_;
@@ -631,6 +645,7 @@ private:
                       "The well solver 'cyclic_reduction' of system_cpr needs "
                       "--linear-solver-accelerator=gpu; use 'umfpack' on the CPU.");
         }
+        leadingWellSolve_ = prm.get("leading_well_solve", false);
 
         // add_wells is the same switch the classic CPR/CPRW pair uses: it
         // promotes the pressure stage from reservoir-only CPR to CPRW over the

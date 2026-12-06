@@ -655,6 +655,9 @@ setupSystemCPR(const std::string& conf, const FlowLinearSolverParameters& p)
     // of on the whole of D.  D is block diagonal by well, so this is the same
     // solve for direct and ILU-type well solvers.
     prm.put("preconditioner.per_well_solve", false);
+    // Solve the well system once before the pressure stage, and remove its
+    // correction from the reservoir residual.
+    prm.put("preconditioner.leading_well_solve", false);
 
     // --- Reservoir smoother ---
     prm.put("preconditioner.reservoir_smoother.maxiter", 1);
