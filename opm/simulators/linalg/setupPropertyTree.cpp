@@ -712,7 +712,14 @@ setupSystemCPR(const std::string& conf, const FlowLinearSolverParameters& p)
     prm.put("preconditioner.well_solver.maxiter", 1);
     prm.put("preconditioner.well_solver.tol", p.linear_solver_reduction_);
     prm.put("preconditioner.well_solver.verbosity", 0);
-    prm.put("preconditioner.well_solver.solver", "umfpack"s);
+    // Both are direct solves.  On the GPU the cyclic reduction keeps the well
+    // solve on the device; it falls back to umfpack on the host for wells it
+    // cannot handle.
+    if (useGpu) {
+        prm.put("preconditioner.well_solver.solver", "cyclic_reduction"s);
+    } else {
+        prm.put("preconditioner.well_solver.solver", "umfpack"s);
+    }
     return prm;
 }
 
