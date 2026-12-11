@@ -261,7 +261,38 @@ private:
             sysMatrix_.C = &mergedC_;
             sysMatrix_.D = &mergedD_;
             sysMatrix_.wellLayout = &wellLayout_;
-            sysPrecond_->update();
+            if (shouldRecreateForReuseSetup()) {
+                // Fresh AMG hierarchy on the same schedule as the classic
+                // CPRW, so both paths run with the same coarse solver.
+                OPM_TIMEBLOCK(flexibleSolverCreate);
+                createSystemSolver(prm);
+            } else {
+                sysPrecond_->update();
+            }
+        }
+    }
+
+    // The --cpr-reuse-setup policy of ISTLSolver::shouldCreateSolver(), for a
+    // well structure that has not changed.  The AMG hierarchy depends on the
+    // matrix values, so only updating it in place lets it go stale.
+    bool shouldRecreateForReuseSetup() const
+    {
+        const auto& param = this->parameters_[this->activeSolverNum_];
+        switch (param.cpr_reuse_setup_) {
+        case 0:
+            return true;
+        case 1:
+            return this->simulator_.problem().iterationContext().isFirstGlobalIteration();
+        case 2:
+            return this->iterations() > 10;
+        case 3:
+            return false;
+        case 4:
+            return (this->solveCount_ % param.cpr_reuse_interval_) == 0;
+        default:
+            OPM_THROW(std::runtime_error,
+                      "Invalid value: " + std::to_string(param.cpr_reuse_setup_)
+                          + " for --cpr-reuse-setup parameter, run with --help to see allowed values.");
         }
     }
 
