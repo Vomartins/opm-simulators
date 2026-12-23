@@ -65,25 +65,29 @@ struct StandardPreconditioners<Operator,
             return std::make_shared<GPUJac>(op.getmat(), w);
         });
 
-        // The next two (OPMILU0 and DILU) are the GPU preconditioners that need CPU matrices.
+        // The next three (OPMILU0, also as paroverilu0, and DILU) are the GPU preconditioners that need CPU matrices.
         // Since we are not storing the block size compile time for the GPU matrices
         // **and** we need the CPU matrix for the creation, we need to
         // dispatch the creation of the preconditioner based on the block size.
         //
         // Note that this dispatching is not needed in the future, since we will have a constructor taking GPU matrices directly.
-        F::addCreator("opmilu0", [](const O& op, [[maybe_unused]] const P& prm, const std::function<V()>&, std::size_t) -> PrecPtr {
-            return op.getmat().dispatchOnBlocksize([&](auto blockSizeVal) -> PrecPtr {
-                constexpr int blockSize = decltype(blockSizeVal)::value;
-                const auto cpuMatrix = gpuistl::detail::makeCPUMatrix<O, Dune::FieldMatrix<field_type, blockSize, blockSize>>(op, false);
-                const bool split_matrix = prm.get<bool>("split_matrix", true);
-                const bool tune_gpu_kernels = prm.get<bool>("tune_gpu_kernels", true);
-                const int mixed_precision_scheme = prm.get<int>("mixed_precision_scheme", 0);
-                using CPUMatrixType = std::remove_const_t<std::remove_reference_t<decltype(cpuMatrix)>>;
-                using GPUILU0 =
-                    typename gpuistl::OpmGpuILU0<CPUMatrixType, gpuistl::GpuVector<field_type>, gpuistl::GpuVector<field_type>>;
+        F::addCreator("opmilu0", [](const O& op, const P& prm, const std::function<V()>&, std::size_t) -> PrecPtr {
+            return makeOpmGpuILU0(op, prm);
+        });
 
-                return std::make_shared<GPUILU0>(op.getmat(), cpuMatrix, split_matrix, tune_gpu_kernels, mixed_precision_scheme);
-            });
+        // On one process, the CPU's paroverilu0 is ILU(0) in the natural row
+        // order with inverted diagonal blocks. OpmGpuILU0 computes the same
+        // factorization for a structurally symmetric matrix: its level sets
+        // follow the lower triangle, so each row is factorized after the rows
+        // it depends on, as in the natural order. So a config that names
+        // paroverilu0 runs on both backends. GpuSeqILU0 ("ilu0") would not do:
+        // the device block ILU(0) does not pivot inside the diagonal blocks.
+        F::addCreator("paroverilu0", [](const O& op, const P& prm, const std::function<V()>&, std::size_t) -> PrecPtr {
+            if (prm.get<int>("ilulevel", 0) != 0 || prm.get<double>("relaxation", 1.0) != 1.0) {
+                OPM_THROW(std::invalid_argument,
+                          "paroverilu0 on the GPU supports only ilulevel 0 and relaxation 1");
+            }
+            return makeOpmGpuILU0(op, prm);
         });
 
         F::addCreator("dilu", [](const O& op, [[maybe_unused]] const P& prm, const std::function<V()>&, std::size_t) -> PrecPtr {
@@ -154,7 +158,22 @@ struct StandardPreconditioners<Operator,
         });
     }
 
+private:
+    static PrecPtr makeOpmGpuILU0(const O& op, const P& prm)
+    {
+        return op.getmat().dispatchOnBlocksize([&](auto blockSizeVal) -> PrecPtr {
+            constexpr int blockSize = decltype(blockSizeVal)::value;
+            const auto cpuMatrix = gpuistl::detail::makeCPUMatrix<O, Dune::FieldMatrix<field_type, blockSize, blockSize>>(op, false);
+            const bool split_matrix = prm.get<bool>("split_matrix", true);
+            const bool tune_gpu_kernels = prm.get<bool>("tune_gpu_kernels", true);
+            const int mixed_precision_scheme = prm.get<int>("mixed_precision_scheme", 0);
+            using CPUMatrixType = std::remove_const_t<std::remove_reference_t<decltype(cpuMatrix)>>;
+            using GPUILU0 =
+                typename gpuistl::OpmGpuILU0<CPUMatrixType, gpuistl::GpuVector<field_type>, gpuistl::GpuVector<field_type>>;
 
+            return std::make_shared<GPUILU0>(op.getmat(), cpuMatrix, split_matrix, tune_gpu_kernels, mixed_precision_scheme);
+        });
+    }
 };
 
 
